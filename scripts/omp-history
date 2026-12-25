@@ -1,0 +1,280 @@
+#!/usr/bin/env sh
+'''exec' env PATH="$PATH:$HOME/.local/bin" python3 "$0" "$@"
+' '''
+import argparse
+from collections import deque
+from datetime import datetime, timezone
+import gzip
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(os.environ.get('OMP_HISTORY_DIR', '~/.omp/agent/sessions')).expanduser()
+SUMMARIES = ('compaction', 'branch_summary')
+
+
+def warn(text):
+    print(f'omp-history: {text}', file=sys.stderr)
+
+
+def positive(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError('must be positive')
+    return n
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description='Read local OMP sessions without starting OMP or contacting a model.', epilog='Override sessions root with OMP_HISTORY_DIR. Text and tool data may contain secrets.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name, help_text in [('list', 'recent main sessions'), ('search', 'literal text search, newest first'),
+                            ('info', 'session metadata and turn count'), ('read', 'saved branch since last clear'),
+                            ('handoff', 'goal, summary, paths, Git status and recent turns')]:
+        p = commands.add_parser(name, help=help_text, description=help_text)
+        p.add_argument('--json', action='store_true', help='emit one JSON document')
+        if name in ('list', 'search'):
+            p.add_argument('--cwd', type=Path, help='exact project directory')
+            p.add_argument('--limit', type=positive, default=20, help='maximum sessions (default 20)')
+            if name == 'search':
+                p.add_argument('query')
+        else:
+            p.add_argument('id', help='session UUID or unique prefix')
+        if name in ('read', 'handoff'):
+            p.add_argument('--last', type=positive, default=5 if name == 'handoff' else None,
+                           help='user turns (default: all for read, 5 for handoff)')
+            p.add_argument('--tools', action='store_true', help='include potentially sensitive tool arguments and text results')
+    return parser.parse_args()
+
+
+def open_session(path):
+    return gzip.open(path, 'rb') if path.suffix == '.gz' else path.open('rb')
+
+
+def catalog(cwd=None):
+    if not ROOT.is_dir():
+        raise ValueError(f'no sessions directory: {ROOT}')
+    target = cwd.expanduser().resolve() if cwd else None
+    rows = []
+    for folder in ROOT.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for path in folder.iterdir():
+            if not path.name.endswith(('.jsonl', '.jsonl.gz')) or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with open_session(path) as stream:
+                    header = json.loads(stream.readline())
+                    title = None
+                    if header.get('type') == 'title':
+                        title = header.get('title')
+                        header = json.loads(stream.readline())
+                    if header.get('type') != 'session' or not header.get('id') or not header.get('cwd'):
+                        continue
+                if target and Path(header['cwd']).resolve() != target:
+                    continue
+                stat = path.stat()
+                rows.append(dict(id=header['id'], title=title or header.get('title') or '', cwd=header['cwd'],
+                                 updated=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                                 created=header.get('timestamp'), path=str(path), bytes=stat.st_size,
+                                 parent=header.get('parentSession'), continuation_of=header.get('continuationOf')))
+            except (ValueError, OSError, EOFError) as exc:
+                warn(f'skipping {path}: {exc}')
+    return sorted(rows, key=lambda row: row['updated'], reverse=True)
+
+
+def select(rows, key):
+    if not key.strip():
+        raise ValueError('empty session ID')
+    key = key.lower()
+    matches = [r for r in rows if r['id'].lower().startswith(key)]
+    exact = [r for r in matches if r['id'].lower() == key]
+    matches = exact or matches
+    if not matches:
+        raise ValueError('session not found')
+    if len(matches) != 1:
+        raise ValueError(f'ambiguous ID ({len(matches)} sessions); use a longer ID or narrow OMP_HISTORY_DIR')
+    return matches[0]
+
+
+def events(entry, tools, paths):
+    kind = entry['type']
+    if kind in SUMMARIES:
+        yield kind, entry.get('summary') or entry.get('shortSummary') or ''
+        return
+    if kind != 'message':
+        return
+    msg = entry['message']
+    role = msg.get('role')
+    if role not in ('user', 'assistant') and not (tools and role == 'toolResult'):
+        return
+    content = msg.get('content', [])
+    if isinstance(content, str):
+        content = [{'type': 'text', 'text': content}]
+    if role == 'user':
+        yield role, '\n'.join(b['text'] for b in content if b.get('type') == 'text')
+        return
+    for block in content:
+        if block.get('type') == 'text':
+            label = role if role == 'assistant' else 'result: ' + msg.get('toolName', '')
+            yield label, block['text']
+        elif role == 'assistant' and block.get('type') == 'toolCall':
+            args = block.get('arguments', {})
+            name = block.get('name', '')
+            if paths is not None and isinstance(args, dict):
+                path = args.get('path')
+                if name in ('read', 'write', 'edit', 'grep', 'find') and isinstance(path, str) and '://' not in path:
+                    paths.append(path)
+                if name == 'edit' and isinstance(args.get('input'), str):
+                    marker = '@@' + ':open '
+                    paths.extend(line.removeprefix(marker).strip() for line in args['input'].splitlines() if line.startswith(marker))
+            if tools:
+                yield 'call: ' + name, json.dumps(args, ensure_ascii=False)
+
+
+def branch(row, tools=False, handoff=False):
+    # Retain only displayable data and parent links, never the raw tool payloads by default.
+    nodes = {}
+    leaf = None
+    with open_session(Path(row['path'])) as stream:
+        for number, raw in enumerate(stream, 1):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                if not raw.endswith(b'\n'):
+                    warn(f"{row['id']}: ignoring incomplete final line")
+                    break
+                raise ValueError(f"{row['id']}: malformed record at line {number}") from None
+            if entry.get('type') in ('title', 'session') or not entry.get('id'):
+                continue
+            parent = entry.get('parentId', leaf)
+            leaf = entry['id']
+            paths = [] if handoff else None
+            data = list(events(entry, tools, paths))
+            nodes[leaf] = (None if entry['type'] == 'reset_boundary' else parent, data, paths)
+    chain = []
+    while leaf is not None:
+        if leaf not in nodes:
+            raise ValueError(f"{row['id']}: missing or cyclic parent link")
+        leaf, data, paths = nodes.pop(leaf)
+        if data or paths:
+            chain.append((data, paths))
+    messages = []
+    recent = deque(maxlen=20)
+    for data, paths in reversed(chain):
+        if paths:
+            recent.extend(paths)
+        messages.extend({'role': role, 'text': text} for role, text in data)
+    return messages, list(dict.fromkeys(recent))
+
+
+def snippet(text, query):
+    pos = text.casefold().find(query)
+    if pos < 0:
+        return None
+    start = max(0, pos - 65)
+    return ' '.join(text[start:pos + 135].split())
+
+
+def lookup(rows, args):
+    if args.command == 'list':
+        return rows[:args.limit]
+    query = args.query.strip().casefold()
+    if not query:
+        raise ValueError('empty query')
+    hits = []
+    for row in rows:
+        match = snippet(' '.join(row[k] for k in ('title', 'cwd', 'id')), query)
+        if match is None:
+            try:
+                messages, _ = branch(row)
+            except (OSError, ValueError, EOFError) as exc:
+                warn(f'skipping {row["id"]}: {exc}')
+                continue
+            for msg in reversed(messages):
+                match = snippet(msg['text'], query)
+                if match is not None:
+                    break
+        if match is not None:
+            hits.append(dict(row, match=match))
+            if len(hits) == args.limit:
+                break
+    return hits
+
+
+def git_status(cwd):
+    if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+        return 'project directory unavailable'
+    try:
+        result = subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+                                 'status', '--short', '--branch', '--ignore-submodules=all'], cwd=cwd,
+                                env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                                capture_output=True, text=True, errors='replace', timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'Git status unavailable'
+    if result.returncode:
+        return 'not a Git worktree or status unavailable'
+    lines = result.stdout.splitlines()
+    return '\n'.join(lines[:60] + ([f'... {len(lines)-60} more lines'] if len(lines) > 60 else []))
+
+
+def detail(row, args):
+    handoff = args.command == 'handoff'
+    messages, paths = branch(row, getattr(args, 'tools', False), handoff)
+    starts = [i for i, msg in enumerate(messages) if msg['role'] == 'user']
+    result = dict(row, turns=len(starts))
+    if args.command == 'info':
+        return result
+    start = starts[-args.last] if args.last and len(starts) >= args.last else 0
+    if handoff:
+        result['goal'] = messages[starts[0]]['text'] if starts else ''
+        summary = next((m for m in reversed(messages) if m['role'] in SUMMARIES), None)
+        result['summary'] = summary['text'] if summary else ''
+        result['path_hints'] = paths
+        result['git_status'] = git_status(row['cwd'])
+        messages = [m for i, m in enumerate(messages) if i >= start and m is not summary and not (starts and i == starts[0])]
+    else:
+        messages = messages[start:]
+    result['messages'] = messages
+    return result
+
+
+def render(data):
+    if isinstance(data, list):
+        for row in data:
+            print(row['updated'][:19] + 'Z', row['id'], row['cwd'], ' '.join(row['title'].split()), sep='\t')
+            if 'match' in row:
+                print('  ' + row['match'])
+        return
+    for key, value in data.items():
+        if key == 'messages':
+            for msg in value:
+                print(f"\n## {msg['role']}\n{msg['text']}")
+        elif key in ('goal', 'summary', 'git_status', 'path_hints'):
+            print(f'\n## {key}')
+            print(('\n'.join(value) if isinstance(value, list) else value) or '(none)')
+        elif value is not None:
+            print(f'{key}: {value}')
+
+
+def main():
+    args = arguments()
+    rows = catalog(getattr(args, 'cwd', None))
+    data = lookup(rows, args) if args.command in ('list', 'search') else detail(select(rows, args.id), args)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        render(data)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except BrokenPipeError:
+        sys.exit(0)
+    except (OSError, EOFError, ValueError) as exc:
+        warn(exc)
+        sys.exit(1)
